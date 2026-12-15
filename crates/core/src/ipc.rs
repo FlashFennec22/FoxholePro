@@ -7,17 +7,31 @@
 //! Anyone signed in to the PC may read status and the query log, and ask for a list refresh.
 //! Changing settings needs an elevated administrator: the service checks the caller's token on
 //! every such request, so the app sends them through a helper started via UAC.
+//!
+//! The service runs as SYSTEM and any signed-in user can connect, so what one caller can make it
+//! hold is bounded: requests over `MAX_UNPRIVILEGED_MESSAGE` are read only from an elevated
+//! administrator, a body is buffered only as fast as it actually arrives and must arrive within
+//! `BODY_TIMEOUT`, and at most `MAX_CONNECTIONS` connections are served at once.
 
 use crate::{engine::Shared, querylog, store::ConfigUpdate, upstream::ResolverStatus};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
 /// Big enough for a settings change carrying an imported list.
 pub const MAX_MESSAGE: usize = 96 * 1024 * 1024;
+/// The largest request anyone may send. Only settings changes are bigger, and only an elevated
+/// administrator may make those, so a larger one is read only after checking the caller.
+pub const MAX_UNPRIVILEGED_MESSAGE: usize = 64 * 1024;
 pub const MAX_LOG_BATCH: usize = 5000;
+/// Connections served at once. Further clients wait (the pipe reports busy) until one closes.
+const MAX_CONNECTIONS: usize = 128;
+/// How long a request's body may take to arrive once its length has been read.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Initial buffer for a body; it grows as data arrives, never ahead of it.
+const INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -99,6 +113,14 @@ pub struct ListStatus {
 // ---------- framing ----------
 
 pub async fn read_msg<T: for<'de> Deserialize<'de>>(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<T>> {
+    match read_len(r).await? {
+        Some(n) => read_body(r, n).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A message's length prefix, or None if the peer closed the connection between messages.
+async fn read_len(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<usize>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -109,9 +131,18 @@ pub async fn read_msg<T: for<'de> Deserialize<'de>>(r: &mut (impl AsyncRead + Un
     if n > MAX_MESSAGE {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
     }
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf).await?;
-    serde_json::from_slice(&buf).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Ok(Some(n))
+}
+
+/// Reads and parses an `n`-byte body. The buffer grows as bytes arrive, so a peer that announces
+/// a large message without sending it costs nothing.
+async fn read_body<T: for<'de> Deserialize<'de>>(r: &mut (impl AsyncRead + Unpin), n: usize) -> io::Result<T> {
+    let mut buf = Vec::with_capacity(n.min(INITIAL_BODY_CAPACITY));
+    r.take(n as u64).read_to_end(&mut buf).await?;
+    if buf.len() < n {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "message cut short"));
+    }
+    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 pub async fn write_msg<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), msg: &T) -> io::Result<()> {
@@ -146,9 +177,11 @@ fn write_msg_sync<T: Serialize>(w: &mut impl io::Write, msg: &T) -> Result<()> {
 
 // ---------- server ----------
 
+const NEEDS_ADMIN: &str = "Changing settings needs administrator rights.";
+
 async fn handle(req: Request, admin: bool, state: &Shared) -> Response {
     if req.needs_admin() && !admin {
-        return Response::Error { message: "Changing settings needs administrator rights.".into() };
+        return Response::Error { message: NEEDS_ADMIN.into() };
     }
     match req {
         Request::Status => Response::Status { status: Box::new(state.status()) },
@@ -185,19 +218,41 @@ async fn handle(req: Request, admin: bool, state: &Shared) -> Response {
     }
 }
 
-/// Serves one connection. `is_admin` is asked after each request is read, because on Windows the
-/// caller's identity can only be checked once it has sent something.
+/// Serves one connection. `is_admin` is asked once a request's length has been read, because on
+/// Windows the caller's identity can only be checked once it has sent something.
 async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, state: Arc<Shared>, is_admin: impl Fn(&S) -> bool) {
     loop {
-        let req: Request = match read_msg(&mut s).await {
-            Ok(Some(r)) => r,
+        let n = match read_len(&mut s).await {
+            Ok(Some(n)) => n,
             Ok(None) => return,
             Err(e) => {
                 debug!(error = %e, "control connection closed");
                 return;
             }
         };
-        let admin = req.needs_admin() && is_admin(&s);
+        // Before reading the body, so a large one is only ever buffered for an administrator.
+        let mut admin = None;
+        if n > MAX_UNPRIVILEGED_MESSAGE {
+            if !is_admin(&s) {
+                warn!(bytes = n, "refused an oversized request from a caller who isn't an administrator");
+                // The unread body leaves the connection out of step, so it ends here.
+                let _ = write_msg(&mut s, &Response::Error { message: NEEDS_ADMIN.into() }).await;
+                return;
+            }
+            admin = Some(true);
+        }
+        let req: Request = match tokio::time::timeout(BODY_TIMEOUT, read_body(&mut s, n)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                debug!(error = %e, "control connection closed");
+                return;
+            }
+            Err(_) => {
+                debug!("control request took too long to arrive; closing the connection");
+                return;
+            }
+        };
+        let admin = req.needs_admin() && admin.unwrap_or_else(|| is_admin(&s));
         let resp = handle(req, admin, &state).await;
         if write_msg(&mut s, &resp).await.is_err() {
             return;
@@ -205,11 +260,20 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, state: Arc<Shar
     }
 }
 
+/// Waits until fewer than `MAX_CONNECTIONS` connections are being served. The permit is held by
+/// the connection's task and released when it ends.
+async fn connection_slot(slots: &Arc<tokio::sync::Semaphore>) -> tokio::sync::OwnedSemaphorePermit {
+    slots.clone().acquire_owned().await.expect("the semaphore is never closed")
+}
+
 #[cfg(windows)]
 pub async fn serve(state: Arc<Shared>) {
     use crate::win::pipe;
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut first = true;
     loop {
+        // No pipe instance is offered while every slot is taken, so new clients see "busy" and wait.
+        let slot = connection_slot(&slots).await;
         let server = match pipe::create_server(first) {
             Ok(s) => s,
             Err(e) => {
@@ -224,7 +288,10 @@ pub async fn serve(state: Arc<Shared>) {
             continue;
         }
         let state = state.clone();
-        tokio::spawn(serve_conn(server, state, pipe::client_is_admin));
+        tokio::spawn(async move {
+            serve_conn(server, state, pipe::client_is_admin).await;
+            drop(slot);
+        });
     }
 }
 
@@ -239,11 +306,17 @@ pub async fn serve(state: Arc<Shared>) {
             return;
         }
     };
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
+        let slot = connection_slot(&slots).await;
         match listener.accept().await {
             // Development builds trust whoever can reach the socket.
             Ok((s, _)) => {
-                tokio::spawn(serve_conn(s, state.clone(), |_| true));
+                let state = state.clone();
+                tokio::spawn(async move {
+                    serve_conn(s, state, |_| true).await;
+                    drop(slot);
+                });
             }
             Err(e) => {
                 warn!(error = %e, "control socket accept failed");
@@ -310,14 +383,77 @@ mod tests {
         assert!(read_msg::<Request>(&mut b).await.is_err());
     }
 
-    #[tokio::test]
-    async fn settings_need_admin() {
+    fn test_state() -> Arc<Shared> {
         let mut cfg = crate::config::Config::default();
         cfg.lists.clear();
-        let state = Shared::new(cfg.clone(), "").unwrap();
-        let update = ConfigUpdate { config: cfg, custom_rules: String::new(), uploads: vec![] };
+        Shared::new(cfg, "").unwrap()
+    }
+
+    #[tokio::test]
+    async fn settings_need_admin() {
+        let state = test_state();
+        let update = ConfigUpdate { config: (*state.config()).clone(), custom_rules: String::new(), uploads: vec![] };
         let r = handle(Request::SetConfig { update: Box::new(update) }, false, &state).await;
         assert!(matches!(r, Response::Error { .. }));
         assert!(matches!(handle(Request::Status, false, &state).await, Response::Status { .. }));
+    }
+
+    /// A `status` request padded with whitespace (still valid JSON) to `len` bytes, with its prefix.
+    fn padded_status(len: usize) -> Vec<u8> {
+        let mut body = br#"{"op":"status"}"#.to_vec();
+        body.resize(len, b' ');
+        let mut out = (len as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Serves one connection; returns the client end and how often the caller's rights were checked.
+    fn serve_test_conn(admin: bool) -> (tokio::io::DuplexStream, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let c = checks.clone();
+        tokio::spawn(serve_conn(server, test_state(), move |_| {
+            c.fetch_add(1, Ordering::Relaxed);
+            admin
+        }));
+        (client, checks)
+    }
+
+    #[tokio::test]
+    async fn small_requests_need_no_rights_check() {
+        let (mut c, checks) = serve_test_conn(false);
+        c.write_all(&padded_status(200)).await.unwrap();
+        assert!(matches!(read_msg::<Response>(&mut c).await.unwrap(), Some(Response::Status { .. })));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn large_requests_are_refused_unread_from_non_admins() {
+        let (mut c, checks) = serve_test_conn(false);
+        // Only the length: the service must answer without waiting for (or buffering) the body.
+        c.write_all(&(MAX_MESSAGE as u32).to_le_bytes()).await.unwrap();
+        let r = read_msg::<Response>(&mut c).await.unwrap();
+        assert!(matches!(r, Some(Response::Error { ref message }) if message == NEEDS_ADMIN), "{r:?}");
+        assert!(read_msg::<Response>(&mut c).await.unwrap().is_none(), "connection should be closed");
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn large_requests_are_read_from_admins() {
+        let (mut c, checks) = serve_test_conn(true);
+        c.write_all(&padded_status(MAX_UNPRIVILEGED_MESSAGE + 1)).await.unwrap();
+        assert!(matches!(read_msg::<Response>(&mut c).await.unwrap(), Some(Response::Status { .. })));
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_short_is_an_error() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        a.write_all(&1000u32.to_le_bytes()).await.unwrap();
+        a.write_all(br#"{"op":"#).await.unwrap();
+        drop(a);
+        let e = read_msg::<Request>(&mut b).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

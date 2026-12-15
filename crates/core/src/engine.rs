@@ -29,7 +29,7 @@ use tokio::{
     net::{TcpListener, UdpSocket},
     sync::Notify,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Default)]
 struct ListState {
@@ -293,6 +293,16 @@ impl Default for Listen {
     }
 }
 
+/// Starts the DNS listeners on [::1]. Fails if the port can't be had there right now, typically
+/// because another program holds it; nothing is left bound then.
+async fn listen_v6(port: u16, state: &Arc<Shared>) -> std::io::Result<()> {
+    let udp = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await?;
+    let tcp = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await?;
+    tokio::spawn(dns::serve_udp(udp, state.clone()));
+    tokio::spawn(dns::serve_tcp(tcp, state.clone()));
+    Ok(())
+}
+
 /// Runs the resolver until `shutdown` is notified. If `manage_dns`, points Windows at us while
 /// running and restores the original settings on exit. `on_ready` is called once the DNS
 /// listeners are bound, i.e. once the resolver can actually answer.
@@ -310,15 +320,13 @@ pub async fn run(cfg: Config, shutdown: Arc<Notify>, manage_dns: bool, listen: L
     tokio::spawn(dns::serve_udp(udp, state.clone()));
     tokio::spawn(dns::serve_tcp(tcp, state.clone()));
 
-    let mut ipv6 = false;
-    match (UdpSocket::bind((Ipv6Addr::LOCALHOST, listen.port)).await, TcpListener::bind((Ipv6Addr::LOCALHOST, listen.port)).await) {
-        (Ok(u), Ok(t)) => {
-            tokio::spawn(dns::serve_udp(u, state.clone()));
-            tokio::spawn(dns::serve_tcp(t, state.clone()));
-            ipv6 = true;
+    let mut ipv6 = match listen_v6(listen.port, &state).await {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(error = %e, "could not listen on [::1]; IPv6 DNS settings are left alone until it can, which is tried again on every check");
+            false
         }
-        _ => warn!("could not listen on [::1]; the IPv6 DNS server entry will not be set"),
-    }
+    };
     info!(ipv6, port = listen.port, "DNS listener ready on loopback");
     on_ready();
 
@@ -349,6 +357,17 @@ pub async fn run(cfg: Config, shutdown: Arc<Notify>, manage_dns: bool, listen: L
                 }
             }
         }
+        // Whatever kept us off [::1] (another program on the port, a slow start at boot) may be
+        // gone. Until then Windows may send some lookups to the adapters' own IPv6 DNS servers.
+        if !ipv6 {
+            match listen_v6(listen.port, &state).await {
+                Ok(()) => {
+                    ipv6 = true;
+                    info!("now listening on [::1]; IPv6 DNS settings will point at Foxhole Pro too");
+                }
+                Err(e) => debug!(error = %e, "still can't listen on [::1]"),
+            }
+        }
         if manage_dns {
             match tokio::task::spawn_blocking(move || sysdns::apply(ipv6)).await {
                 Ok(Err(e)) => warn!(error = %e, "failed to apply system DNS settings"),
@@ -375,4 +394,34 @@ pub async fn run(cfg: Config, shutdown: Arc<Notify>, manage_dns: bool, listen: L
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::Message;
+    use hickory_proto::rr::{rdata::A, RData};
+
+    #[tokio::test]
+    async fn the_ipv6_listener_starts_once_the_port_is_free() {
+        let mut cfg = Config::default();
+        cfg.lists.clear();
+        let state = Shared::new(cfg, "||ads.example^\n").unwrap();
+
+        // Another program holds the port on [::1].
+        let squatter = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        assert!(listen_v6(port, &state).await.is_err());
+
+        // It lets go; the next try takes the port and answers there.
+        drop(squatter);
+        listen_v6(port, &state).await.unwrap();
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let query = wire::build_query("x.ads.example", RecordType::A).unwrap();
+        client.send_to(&query, (Ipv6Addr::LOCALHOST, port)).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf)).await.unwrap().unwrap();
+        let r = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(r.answers[0].data, RData::A(A(Ipv4Addr::UNSPECIFIED)), "blocked by the user's rule");
+    }
 }
