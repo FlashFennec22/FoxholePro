@@ -2,8 +2,9 @@
 //! removes Foxhole first (keeping its settings); the first `install-service` imports them:
 //!
 //! - its allow/block entries become the user's own rules (`@@||domain^` / `||domain^`);
-//! - its blocklists and DNS-over-HTTPS servers, if they were changed from Foxhole's defaults;
-//! - whether the unencrypted fallback was turned off.
+//! - its blocklists and DNS-over-HTTPS servers, if they were changed from Foxhole's defaults.
+//!
+//! Foxhole's unencrypted fallback setting is not carried over: Foxhole Pro starts with it off.
 //!
 //! Foxhole's folder (%ProgramData%\Foxhole) is left as it was.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -15,7 +16,7 @@ use foxhole_core::{
     rules,
 };
 use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 const FOXHOLE_DEFAULT_LIST: &str = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.plus.txt";
 const FOXHOLE_DEFAULT_DOH: [&str; 2] = ["https://security.cloudflare-dns.com/dns-query", "https://dns.quad9.net/dns-query"];
@@ -44,7 +45,6 @@ struct OldList {
 #[serde(default)]
 struct OldUpstream {
     timeout_ms: Option<u64>,
-    fallback: Option<Vec<SocketAddr>>,
     doh: Option<Vec<OldDoh>>,
 }
 
@@ -106,9 +106,6 @@ pub fn convert(text: &str) -> Result<Imported> {
     if let Some(up) = old.upstream {
         if let Some(t) = up.timeout_ms.filter(|t| (200..=10_000).contains(t)) {
             cfg.upstream.timeout_ms = t;
-        }
-        if let Some(fallback) = up.fallback {
-            cfg.upstream.plain_fallback = !fallback.is_empty();
         }
         if let Some(doh) = up.doh.filter(|d| !d.is_empty()) {
             let urls: Vec<&str> = doh.iter().map(|d| d.url.as_str()).collect();
