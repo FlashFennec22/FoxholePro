@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn fallback_uses_resolver_addresses_then_bootstrap() {
-        let mut cfg = UpstreamConfig::default();
+        let mut cfg = UpstreamConfig { plain_fallback: true, ..Default::default() };
         cfg.resolvers.truncate(1);
         cfg.resolvers[0].ips = vec!["1.1.1.2".parse().unwrap(), "1.0.0.2".parse().unwrap()];
         let up = Upstream::new(&cfg).unwrap();

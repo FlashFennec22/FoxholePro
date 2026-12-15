@@ -27,7 +27,7 @@ Two programs, installed to `C:\Program Files\Foxhole Pro`:
 1. The service listens on `127.0.0.1:53` and `[::1]:53` (UDP and TCP). Blocked names get `0.0.0.0`
    / `::` (or an empty answer for other record types). Everything else goes to the first resolver
    in your list that answers, over DNS-over-HTTPS; one that fails 3 times in a row is skipped for
-   30 s. If none answer, it can fall back to plain DNS (on by default, can be turned off).
+   30 s. If none answer, it can fall back to plain DNS (off by default, can be turned on).
    Fallback answers are never cached.
 2. Resolver addresses are pinned (every preset ships with its IPs) so reaching DNS never needs
    DNS. A custom resolver given only by URL is looked up through the *bootstrap servers*

@@ -108,7 +108,7 @@ impl Default for UpstreamConfig {
             ],
             timeout_ms: 1500,
             bootstrap: vec!["9.9.9.9".parse().unwrap(), "1.1.1.1".parse().unwrap()],
-            plain_fallback: true,
+            plain_fallback: false,
         }
     }
 }
