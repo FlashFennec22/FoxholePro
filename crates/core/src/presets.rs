@@ -2,8 +2,10 @@
 //!
 //! Resolver addresses are pinned so the service never needs DNS to reach its DNS servers. Every
 //! entry was checked against the live service (a DoH query sent to each pinned IPv4 address) on
-//! 2026-12-15, except Mullvad, whose addresses match its published DNS records but whose servers
-//! couldn't be reached from the network the check ran on.
+//! 2026-12-15.
+//!
+//! Mullvad's public DNS was removed when Mullvad shut it down. Settings that still list it keep
+//! it as an ordinary custom resolver: its queries fail and move on to the next resolver.
 
 use crate::config::{ListConfig, Resolver};
 
@@ -120,25 +122,12 @@ pub const RESOLVERS: &[ResolverPreset] = &[
         ips: &["94.140.14.140", "94.140.14.141", "2a10:50c0::1:ff", "2a10:50c0::2:ff"],
         filtering: Filtering::None,
     },
+    // A single endpoint: Hagezi Pro plus Hagezi TIF, blocked names answered with NXDOMAIN.
     ResolverPreset {
-        provider: "Mullvad",
-        variant: "Standard",
-        url: "https://dns.mullvad.net/dns-query",
-        ips: &["194.242.2.2", "2a07:e340::2"],
-        filtering: Filtering::None,
-    },
-    ResolverPreset {
-        provider: "Mullvad",
-        variant: "Ad-blocking",
-        url: "https://adblock.dns.mullvad.net/dns-query",
-        ips: &["194.242.2.3", "2a07:e340::3"],
-        filtering: Filtering::Ads,
-    },
-    ResolverPreset {
-        provider: "Mullvad",
-        variant: "Base",
-        url: "https://base.dns.mullvad.net/dns-query",
-        ips: &["194.242.2.4", "2a07:e340::4"],
+        provider: "DNSBunker",
+        variant: "",
+        url: "https://dnsbunker.org/dns-query",
+        ips: &["185.250.250.61", "2a0a:51c1:a:ea::"],
         filtering: Filtering::Ads,
     },
     ResolverPreset {

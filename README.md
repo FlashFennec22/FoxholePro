@@ -6,8 +6,8 @@ malware for every app on the PC by answering DNS itself, and sends everything el
 encrypted with DNS-over-HTTPS. Unlike Foxhole, you can choose where those queries go and what gets
 blocked, from a window instead of a config file:
 
-- **Resolvers**: pick from 22 popular DNS-over-HTTPS services (Cloudflare, Quad9, AdGuard DNS,
-  Mullvad, Google, Control D, DNS4EU, OpenDNS, CIRA…), add any DoH URL of your own, or paste a
+- **Resolvers**: pick from 20 popular DNS-over-HTTPS services (Cloudflare, Quad9, AdGuard DNS,
+  DNSBunker, Google, Control D, DNS4EU, OpenDNS, CIRA…), add any DoH URL of your own, or paste a
   DNS stamp (`sdns://…`). Order them, test them, see how each is doing.
 - **Blocklists**: Hagezi Pro++ by default; add other well-known lists, any AdGuard-style, hosts
   or domain list by URL, or import one from a file.
