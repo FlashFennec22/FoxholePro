@@ -1,4 +1,4 @@
-# Foxhole Pro
+# Foxhole Pro DNS Ad Blocker
 
 A system-wide DNS ad blocker for Windows 11 (and 10, version 2004 or later), and the successor to
 [Foxhole](https://github.com/FlashFennec22/Foxhole). Like Foxhole it blocks ads, trackers and
