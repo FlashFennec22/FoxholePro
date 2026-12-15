@@ -9,7 +9,7 @@ use foxhole_core::{config::MAX_QUERY_LOG, paths};
 pub struct State {
     #[cfg(windows)]
     autostart: bool,
-    #[cfg(all(windows, updates))]
+    #[cfg(windows)]
     check_updates: bool,
 }
 
@@ -18,7 +18,7 @@ impl State {
         Self {
             #[cfg(windows)]
             autostart: crate::winapp::autostart_enabled(),
-            #[cfg(all(windows, updates))]
+            #[cfg(windows)]
             check_updates: crate::winapp::auto_update_enabled(),
         }
     }
@@ -67,7 +67,6 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             if ui.checkbox(&mut app.settings.autostart, "Show the Foxhole Pro icon in the notification area when I sign in").changed() {
                 crate::winapp::set_autostart(app.settings.autostart);
             }
-            #[cfg(updates)]
             if ui.checkbox(&mut app.settings.check_updates, "Check for Foxhole Pro updates automatically").changed() {
                 crate::winapp::set_setting("CheckForUpdates", &(app.settings.check_updates as u32));
             }

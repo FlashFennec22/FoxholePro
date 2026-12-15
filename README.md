@@ -120,26 +120,18 @@ Debug builds of the app take screenshots of every page with
 
 ## Updates
 
-The app's update checker works like Foxhole's: the tray checks GitHub's latest release once a day,
-and only offers a release whose `foxholepro-update.json` is signed with an offline
-[minisign](https://jedisct1.github.io/minisign/) key. **It is compiled in only once
-`resources/update-signing.pub` exists**, so builds without a key simply have no updater.
-
-One-time setup, with a new key (don't reuse Foxhole's):
-
-    minisign -G -p resources\update-signing.pub -s <somewhere outside this repo>\foxholepro.key
-
-Commit the `.pub` file; keep the `.key` file and its password off GitHub (including Actions
-secrets) and backed up. If you use rsign2 instead of minisign, pass `-E` for an Ed25519 key: its
-default post-quantum keys aren't minisign-compatible.
+The tray checks GitHub's latest release once a day (this can be turned off in the window's
+settings, and "Check for updates" in the tray menu checks at once). If it is newer than the
+installed version, the tray offers to open the release page; nothing is downloaded or installed
+automatically.
 
 To publish a release:
 
 1. Bump `version` in the workspace `Cargo.toml` first; the installer reads it from the exe.
 2. Build the exes and the installer.
-3. `.\installer\sign-release.ps1 -SecretKey <path>\foxholepro.key -NotesFile notes.txt`
-4. Tag it `vX.Y.Z` and attach `FoxholePro-Setup-X.Y.Z.exe`, `foxholepro-update.json` and
-   `foxholepro-update.json.minisig` from `installer\Output\`.
+3. Tag it `vX.Y.Z` (the checker reads the version from the tag) and attach
+   `FoxholePro-Setup-X.Y.Z.exe` from `installer\Output\`. The release notes are shown in the
+   update prompt. Pre-releases and drafts are never offered.
 
 The checker expects releases at `github.com/FlashFennec22/FoxholePro` (`crates/app/src/update.rs`).
 

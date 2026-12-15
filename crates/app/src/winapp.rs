@@ -40,7 +40,6 @@ pub fn set_setting(name: &str, value: &impl winreg::types::ToRegValue) {
     }
 }
 
-#[cfg_attr(not(updates), allow(dead_code))]
 pub fn auto_update_enabled() -> bool {
     settings().and_then(|k| k.get_value::<u32, _>("CheckForUpdates").ok()) != Some(0)
 }

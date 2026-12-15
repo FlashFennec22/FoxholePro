@@ -13,14 +13,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../../build/winres.rs");
     println!("cargo:rerun-if-changed=../../resources/foxholepro.ico");
     println!("cargo:rerun-if-env-changed=FOXHOLEPRO_SKIP_RESOURCES");
-    println!("cargo:rerun-if-changed=../../resources/update-signing.pub");
-    // The app's update checker is compiled in only once a signing key exists (see README).
-    println!("cargo::rustc-check-cfg=cfg(updates)");
-    if env::var("CARGO_PKG_NAME").as_deref() == Ok("foxholepro-app")
-        && Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../resources/update-signing.pub").exists()
-    {
-        println!("cargo::rustc-cfg=updates");
-    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
