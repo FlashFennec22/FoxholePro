@@ -62,7 +62,7 @@ pub fn start_failure_path() -> PathBuf {
     data_dir().join("start-failed.json")
 }
 
-/// Per-user state of the app (tray lock, pending UAC requests, downloaded updates).
+/// Per-user state of the app (tray lock, pending UAC requests).
 pub fn local_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);

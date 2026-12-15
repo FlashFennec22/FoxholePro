@@ -33,9 +33,7 @@ tokio.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
 rfd = { version = "0.15", default-features = false }
 # Update checker (src/update.rs).
-minisign-verify = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn", "blocking"] }
-sha2 = "0.10"
 # Tray icon; tray-icon 0.19 pairs with tao 0.30.
 tao = "0.30"
 tray-icon = "0.19"

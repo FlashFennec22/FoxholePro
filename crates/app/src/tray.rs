@@ -3,7 +3,6 @@
 //! service.
 
 use crate::{fox, winapp};
-#[cfg(updates)]
 use crate::update::{self, Release, Version};
 use foxhole_core::{
     ipc::{self, Request, Response},
@@ -18,9 +17,7 @@ use std::{
     ptr, thread,
     time::Duration,
 };
-#[cfg(updates)]
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(updates)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tao::{
     event::Event,
@@ -34,10 +31,8 @@ use windows_sys::Win32::{
     System::Threading::{WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE},
     UI::WindowsAndMessaging::{AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_STYLE},
 };
-#[cfg(updates)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_YESNO};
 
-#[cfg(updates)]
 const UPDATE_CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
 /// The service's reason for not starting is cut to this length in the notice (the log has it all).
 const MAX_REASON_CHARS: usize = 300;
@@ -71,10 +66,7 @@ enum UserEvent {
     OpenWindow,
     Status(Snapshot),
     Error(String),
-    #[cfg(updates)]
     UpdateAvailable(Release),
-    #[cfg(updates)]
-    UpdateBusy(bool),
     /// The installer asked every copy of the app to exit.
     Quit,
 }
@@ -163,7 +155,6 @@ fn fmt_num(n: u64) -> String {
     crate::window::theme::fmt_num(n)
 }
 
-#[cfg(updates)]
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -177,7 +168,6 @@ fn make_icon(rgb: [u8; 3], on: bool) -> Icon {
 
 // ---------- update checks (settings in HKCU\Software\FoxholePro) ----------
 
-#[cfg(updates)]
 mod updates {
     use super::*;
 
@@ -187,7 +177,7 @@ mod updates {
         now < last || now - last >= UPDATE_CHECK_EVERY_SECS // `now < last`: the clock was set back
     }
 
-    /// One update check or install at a time (an automatic prompt can be open while the menu is clicked).
+    /// One update check at a time (an automatic prompt can be open while the menu is clicked).
     static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
 
     pub struct UpdateGuard;
@@ -229,27 +219,23 @@ mod updates {
         let prompted = winapp::settings().and_then(|k| k.get_value::<String, _>("LastPromptedVersion").ok());
         if manual || prompted.as_deref() != Some(seen.as_str()) {
             winapp::set_setting("LastPromptedVersion", &seen);
-            if ask_to_install(&release) {
-                install(proxy, &release);
+            if ask_to_open(&release) {
+                open_release_page();
             }
         }
     }
 
-    fn ask_to_install(release: &Release) -> bool {
+    fn ask_to_open(release: &Release) -> bool {
         let notes = if release.notes.is_empty() { String::new() } else { format!("What's new:\n{}\n\n", release.notes) };
-        let action = "Download and install it now? Windows will ask for permission to make changes.";
+        let action = "Open the release page to download it?";
         let text = format!("Foxhole Pro {} is available. You have {}.\n\n{notes}{action}", release.version, Version::current());
         message_box(&text, MB_YESNO | MB_ICONQUESTION) == IDYES
     }
 
-    /// Worker thread. Downloads, verifies and starts the installer, which then closes this app.
-    pub fn install(proxy: &EventLoopProxy<UserEvent>, release: &Release) {
-        let _ = proxy.send_event(UserEvent::UpdateBusy(true));
-        // `run` returns false if the UAC prompt was declined; nothing to report then.
-        if let Err(e) = update::download(release, &paths::local_dir().join("updates")).and_then(|i| i.run()) {
-            message_box(&format!("Couldn't install the update.\n\n{e:#}"), MB_OK | MB_ICONWARNING);
+    pub fn open_release_page() {
+        if let Err(e) = update::open_release_page() {
+            message_box(&format!("{e:#}\n\nThe new version is at {}", update::RELEASE_PAGE), MB_OK | MB_ICONWARNING);
         }
-        let _ = proxy.send_event(UserEvent::UpdateBusy(false));
     }
 
     pub fn spawn_daily_check(proxy: EventLoopProxy<UserEvent>) {
@@ -304,14 +290,12 @@ pub fn run() {
     let toggle_item = MenuItem::new("Please wait…", false, None);
     let log_item = MenuItem::new("Query log", true, None);
     let autostart_item = CheckMenuItem::new("Start with Windows", true, winapp::autostart_enabled(), None);
-    #[cfg(updates)]
     let update_item = MenuItem::new("Check for updates", true, None);
     let quit_item = MenuItem::new("Quit tray icon", true, None);
 
     let menu = Menu::new();
     menu.append_items(&[&status_item, &counts_item, &PredefinedMenuItem::separator(), &open_item, &toggle_item, &log_item, &PredefinedMenuItem::separator(), &autostart_item])
         .expect("building menu");
-    #[cfg(updates)]
     menu.append(&update_item).expect("building menu");
     menu.append_items(&[&PredefinedMenuItem::separator(), &quit_item]).expect("building menu");
 
@@ -319,7 +303,6 @@ pub fn run() {
     let toggle_id = toggle_item.id().clone();
     let log_id = log_item.id().clone();
     let autostart_id = autostart_item.id().clone();
-    #[cfg(updates)]
     let update_id = update_item.id().clone();
     let quit_id = quit_item.id().clone();
 
@@ -365,19 +348,12 @@ pub fn run() {
         });
     }
 
-    #[cfg(updates)]
     updates::spawn_daily_check(proxy.clone());
 
     let mut current = State::Pending;
     // The state whose icon is showing; the counts change every few seconds, the icon rarely.
     let mut shown: Option<State> = None;
-    #[cfg(updates)]
     let mut available: Option<Release> = None;
-    #[cfg(updates)]
-    let update_text = |available: &Option<Release>| match available {
-        Some(r) => format!("Install Foxhole Pro {}…", r.version),
-        None => "Check for updates".to_string(),
-    };
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -424,17 +400,9 @@ pub fn run() {
                 *control_flow = ControlFlow::Exit;
             }
             UserEvent::Error(msg) => status_item.set_text(format!("Couldn't change protection: {msg}")),
-            #[cfg(updates)]
             UserEvent::UpdateAvailable(release) => {
+                update_item.set_text(format!("Get Foxhole Pro {}…", release.version));
                 available = Some(release);
-                if update_item.is_enabled() {
-                    update_item.set_text(update_text(&available));
-                }
-            }
-            #[cfg(updates)]
-            UserEvent::UpdateBusy(busy) => {
-                update_item.set_enabled(!busy);
-                update_item.set_text(if busy { "Downloading update…".to_string() } else { update_text(&available) });
             }
             UserEvent::Menu(me) => {
                 if me.id == open_id {
@@ -459,18 +427,17 @@ pub fn run() {
                     tray = None;
                     *control_flow = ControlFlow::Exit;
                 }
-                #[cfg(updates)]
                 if me.id == update_id {
-                    // Clicking "Install Foxhole Pro x.y.z…" is the user's yes; otherwise check now.
-                    let p = proxy.clone();
-                    let release = available.clone();
-                    thread::spawn(move || {
-                        let Some(_busy) = updates::UpdateGuard::take() else { return };
-                        match release {
-                            Some(r) => updates::install(&p, &r),
-                            None => updates::check_for_updates(&p, true),
-                        }
-                    });
+                    // Clicking "Get Foxhole Pro x.y.z…" opens the release page; otherwise check now.
+                    if available.is_some() {
+                        updates::open_release_page();
+                    } else {
+                        let p = proxy.clone();
+                        thread::spawn(move || {
+                            let Some(_busy) = updates::UpdateGuard::take() else { return };
+                            updates::check_for_updates(&p, true);
+                        });
+                    }
                 }
             }
         }

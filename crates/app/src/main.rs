@@ -8,7 +8,7 @@ mod backend;
 mod fox;
 #[cfg(windows)]
 mod tray;
-#[cfg(all(windows, updates))]
+#[cfg(windows)]
 mod update;
 #[cfg(windows)]
 mod winapp;
