@@ -28,7 +28,9 @@ tokio.workspace = true
 [target.'cfg(windows)'.dependencies]
 # wgpu renders through Direct3D 12, which falls back to software (WARP) on PCs without a usable
 # GPU driver, so the window opens everywhere. OpenGL isn't guaranteed on Windows.
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+# "clipboard" connects text fields to the system clipboard (Ctrl+C/V/X). Without it, egui keeps a
+# private in-app buffer, so pasting from other programs and copying out of the app both silently fail.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
 rfd = { version = "0.15", default-features = false }
 # Update checker (src/update.rs).
 minisign-verify = "0.3"
@@ -42,5 +44,5 @@ winreg.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 # Off Windows the app is for development only: the window, talking to `foxholepro run`.
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
