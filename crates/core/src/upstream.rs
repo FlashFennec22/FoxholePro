@@ -1,0 +1,475 @@
+//! Forwards queries upstream: DoH resolvers in the configured order (skipping one that keeps
+//! failing), then plain DNS as a last resort if the user allows it.
+
+use crate::{
+    bootstrap::{self, Bootstrap},
+    config::{parse_doh_url, Resolver, UpstreamConfig},
+    wire,
+};
+use anyhow::{anyhow, bail, ensure, Result};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tracing::{debug, info, warn};
+
+/// How long a DoH server that keeps failing is skipped before being tried again.
+const DOWN_FOR_MS: u64 = 30_000;
+/// Consecutive failed queries before a DoH server is skipped. A single dropped packet or slow
+/// reply shouldn't push all traffic off the preferred server.
+const FAILS_BEFORE_DOWN: u32 = 3;
+/// Each plain-DNS attempt costs a full timeout when the network is down; don't stack many.
+const MAX_FALLBACK_SERVERS: usize = 4;
+/// Shown in the query log for answers from the plain-DNS fallback.
+pub const FALLBACK_NAME: &str = "Unencrypted fallback";
+
+struct Server {
+    name: Arc<str>,
+    url: reqwest::Url,
+    /// Milliseconds since `Upstream::start` until which this server is considered down.
+    down_until: AtomicU64,
+    /// Failed queries since this server last answered. Only a success resets it, so a server
+    /// that fails again after its skip window is skipped again straight away.
+    fails: AtomicU32,
+    queries: AtomicU64,
+    errors: AtomicU64,
+    /// Smoothed response time in microseconds; 0 until the first answer.
+    latency_us: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+/// An upstream reply, and whether it came over DoH (encrypted, from a server we authenticated) or
+/// over the plain-DNS fallback, which anyone on the network path can read and forge.
+pub struct Answer {
+    pub wire: Vec<u8>,
+    pub encrypted: bool,
+    /// Which resolver answered, for the query log.
+    pub via: Arc<str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolverState {
+    /// Not asked anything yet.
+    Idle,
+    Ok,
+    /// Recent queries failed, but it is still being tried.
+    Failing,
+    /// Skipped for now after failing repeatedly.
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolverStatus {
+    pub name: String,
+    pub url: String,
+    pub state: ResolverState,
+    pub queries: u64,
+    pub errors: u64,
+    pub avg_ms: Option<f32>,
+    pub last_error: Option<String>,
+}
+
+pub struct Upstream {
+    client: reqwest::Client,
+    servers: Vec<Server>,
+    fallback: Vec<SocketAddr>,
+    fallback_name: Arc<str>,
+    pub fallback_queries: AtomicU64,
+    timeout: Duration,
+    start: Instant,
+}
+
+impl Upstream {
+    pub fn new(cfg: &UpstreamConfig) -> Result<Self> {
+        let enabled: Vec<&Resolver> = cfg.resolvers.iter().filter(|r| r.enabled).collect();
+        ensure!(!enabled.is_empty(), "no resolver is enabled");
+        let timeout = Duration::from_millis(cfg.timeout_ms.max(200));
+
+        let mut pinned: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        let mut servers = Vec::new();
+        for r in &enabled {
+            let ep = parse_doh_url(&r.url)?;
+            if !ep.host_is_ip && !r.ips.is_empty() {
+                let ips = pinned.entry(ep.host.clone()).or_default();
+                for ip in &r.ips {
+                    if !ips.contains(ip) {
+                        ips.push(*ip);
+                    }
+                }
+            }
+            servers.push(Server {
+                name: r.name.as_str().into(),
+                url: ep.url,
+                down_until: AtomicU64::new(0),
+                fails: AtomicU32::new(0),
+                queries: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                latency_us: AtomicU64::new(0),
+                last_error: Mutex::new(None),
+            });
+        }
+        // IPv4 first, as for looked-up addresses.
+        for ips in pinned.values_mut() {
+            ips.sort_by_key(|ip| ip.is_ipv6());
+        }
+
+        let mut fallback = Vec::new();
+        if cfg.plain_fallback {
+            let candidates = enabled.iter().flat_map(|r| r.ips.iter()).chain(&cfg.bootstrap);
+            for ip in candidates {
+                let a = SocketAddr::new(*ip, 53);
+                if !fallback.contains(&a) && fallback.len() < MAX_FALLBACK_SERVERS {
+                    fallback.push(a);
+                }
+            }
+        }
+
+        let resolver = bootstrap::Resolver(Bootstrap::new(pinned, &cfg.bootstrap, timeout));
+        let client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(resolver))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .connect_timeout(timeout * 2)
+            .user_agent(concat!("foxholepro/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            client,
+            servers,
+            fallback,
+            fallback_name: FALLBACK_NAME.into(),
+            fallback_queries: AtomicU64::new(0),
+            timeout,
+            start: Instant::now(),
+        })
+    }
+
+    /// Replaces the plain-DNS fallback servers, which normally always listen on port 53.
+    #[cfg(test)]
+    pub(crate) fn with_fallback(mut self, fallback: Vec<SocketAddr>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    pub async fn resolve(&self, packet: &[u8]) -> Result<Answer> {
+        let mut tried = false;
+        for s in &self.servers {
+            if s.down_until.load(Relaxed) > self.now_ms() {
+                continue; // recently failed: don't make every query wait on it again
+            }
+            tried = true;
+            if let Some(a) = self.try_server(s, packet).await {
+                return Ok(a);
+            }
+        }
+        if !self.fallback.is_empty() {
+            debug!("no DoH server available, using the plain-DNS fallback");
+            let wire = self.udp(packet).await?;
+            self.fallback_queries.fetch_add(1, Relaxed);
+            return Ok(Answer { wire, encrypted: false, via: self.fallback_name.clone() });
+        }
+        // Every server is in its skip window and there is no fallback: rather than fail every
+        // query until a window ends, try them anyway, in case the network is back.
+        if !tried {
+            for s in &self.servers {
+                if let Some(a) = self.try_server(s, packet).await {
+                    return Ok(a);
+                }
+            }
+        }
+        bail!("no resolver answered")
+    }
+
+    async fn try_server(&self, s: &Server, packet: &[u8]) -> Option<Answer> {
+        s.queries.fetch_add(1, Relaxed);
+        let t0 = Instant::now();
+        match self.doh(&s.url, packet).await {
+            Ok(wire) => {
+                let us = t0.elapsed().as_micros() as u64;
+                let old = s.latency_us.load(Relaxed);
+                s.latency_us.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Relaxed);
+                s.fails.store(0, Relaxed);
+                if s.down_until.swap(0, Relaxed) != 0 {
+                    info!(server = %s.name, "DoH server recovered");
+                }
+                Some(Answer { wire, encrypted: true, via: s.name.clone() })
+            }
+            Err(e) => {
+                s.errors.fetch_add(1, Relaxed);
+                *s.last_error.lock().unwrap() = Some(format!("{e:#}"));
+                // This query still moves on to the next server; the server itself is only
+                // skipped for later queries once it has failed several times in a row.
+                let fails = s.fails.fetch_add(1, Relaxed) + 1;
+                if fails < FAILS_BEFORE_DOWN {
+                    debug!(server = %s.name, error = %e, fails, "DoH query failed");
+                    return None;
+                }
+                let now = self.now_ms();
+                let prev = s.down_until.swap(now + DOWN_FOR_MS, Relaxed);
+                if prev <= now {
+                    warn!(server = %s.name, error = %format!("{e:#}"), fails, "DoH server failed repeatedly; skipping it for 30s");
+                }
+                None
+            }
+        }
+    }
+
+    async fn doh(&self, url: &reqwest::Url, packet: &[u8]) -> Result<Vec<u8>> {
+        let resp = self
+            .client
+            .post(url.clone())
+            .timeout(self.timeout)
+            .header(CONTENT_TYPE, "application/dns-message")
+            .header(ACCEPT, "application/dns-message")
+            .body(packet.to_vec())
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = resp.bytes().await?;
+        ensure!(bytes.len() >= 12, "short DoH response");
+        ensure!(bytes[..2] == packet[..2], "DoH response doesn't match the query");
+        Ok(bytes.to_vec())
+    }
+
+    async fn udp(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        for &server in &self.fallback {
+            match wire::udp_exchange(server, packet, self.timeout).await {
+                Ok(r) => return Ok(r),
+                Err(e) => debug!(%server, error = %e, "plain-DNS fallback failed"),
+            }
+        }
+        Err(anyhow!("no resolver answered"))
+    }
+
+    pub fn status(&self) -> Vec<ResolverStatus> {
+        let now = self.now_ms();
+        self.servers
+            .iter()
+            .map(|s| {
+                let queries = s.queries.load(Relaxed);
+                let state = if s.down_until.load(Relaxed) > now {
+                    ResolverState::Down
+                } else if s.fails.load(Relaxed) > 0 {
+                    ResolverState::Failing
+                } else if queries == 0 {
+                    ResolverState::Idle
+                } else {
+                    ResolverState::Ok
+                };
+                let lat = s.latency_us.load(Relaxed);
+                ResolverStatus {
+                    name: s.name.to_string(),
+                    url: s.url.to_string(),
+                    state,
+                    queries,
+                    errors: s.errors.load(Relaxed),
+                    avg_ms: (lat > 0).then(|| lat as f32 / 1000.0),
+                    last_error: s.last_error.lock().unwrap().clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Result of testing one resolver from the app.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub ms: f32,
+    /// What it answered for the test name.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// Sends one query to `resolver` alone, the way the service would, and reports how it went.
+pub async fn probe(resolver: &Resolver, bootstrap: &[IpAddr]) -> Result<Probe> {
+    let mut r = resolver.clone();
+    r.enabled = true;
+    let cfg = UpstreamConfig { resolvers: vec![r], timeout_ms: 5000, bootstrap: bootstrap.to_vec(), plain_fallback: false };
+    let up = Upstream::new(&cfg)?;
+    let q = wire::build_query("example.com", hickory_proto::rr::RecordType::A)?;
+    let t0 = Instant::now();
+    let server = &up.servers[0];
+    let wire = up.doh(&server.url, &q).await?;
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    let (addresses, _) = wire::addresses(&wire)?;
+    ensure!(!addresses.is_empty(), "the resolver answered, but without any address for example.com");
+    Ok(Probe { ms, addresses })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+    };
+
+    const QUERY: [u8; 12] = [0xab, 0xcd, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+
+    /// Minimal DoH stand-in: echoes the query back, or answers HTTP 500 while `fail` is set.
+    pub(crate) async fn doh_server(fail: Arc<AtomicBool>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let fail = fail.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    let body_len = loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&req[..i]).to_ascii_lowercase();
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            if req.len() >= i + 4 + len {
+                                break req[i + 4..i + 4 + len].to_vec();
+                            }
+                        }
+                    };
+                    let resp = if fail.load(Relaxed) {
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    } else {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_len.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&body_len);
+                        r
+                    };
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+        format!("http://{addr}/dns-query")
+    }
+
+    fn upstream_with_fallback(urls: &[String], fallback: &[SocketAddr]) -> Upstream {
+        let cfg = UpstreamConfig {
+            timeout_ms: 1000,
+            plain_fallback: false,
+            bootstrap: vec![],
+            resolvers: urls
+                .iter()
+                .enumerate()
+                .map(|(i, u)| Resolver { name: format!("r{i}"), url: u.clone(), ips: vec![], enabled: true })
+                .collect(),
+        };
+        Upstream::new(&cfg).unwrap().with_fallback(fallback.to_vec())
+    }
+
+    fn upstream(urls: &[String]) -> Upstream {
+        upstream_with_fallback(urls, &[])
+    }
+
+    #[tokio::test]
+    async fn server_is_skipped_only_after_three_failures() {
+        let primary = doh_server(Arc::new(AtomicBool::new(true))).await;
+        let backup = doh_server(Arc::new(AtomicBool::new(false))).await;
+        let up = upstream(&[primary, backup]);
+
+        for _ in 1..FAILS_BEFORE_DOWN {
+            let a = up.resolve(&QUERY).await.unwrap();
+            assert_eq!(a.wire, QUERY);
+            assert_eq!(&*a.via, "r1");
+            assert_eq!(up.servers[0].down_until.load(Relaxed), 0);
+        }
+        assert_eq!(up.resolve(&QUERY).await.unwrap().wire, QUERY);
+        assert!(up.servers[0].down_until.load(Relaxed) > up.now_ms(), "third failure marks it down");
+        assert_eq!(up.servers[1].fails.load(Relaxed), 0);
+        let st = up.status();
+        assert_eq!(st[0].state, ResolverState::Down);
+        assert_eq!(st[1].state, ResolverState::Ok);
+        assert!(st[0].last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn success_resets_the_failure_count() {
+        let fail = Arc::new(AtomicBool::new(true));
+        let primary = doh_server(fail.clone()).await;
+        let backup = doh_server(Arc::new(AtomicBool::new(false))).await;
+        let up = upstream(&[primary, backup]);
+
+        for _ in 1..FAILS_BEFORE_DOWN {
+            up.resolve(&QUERY).await.unwrap();
+        }
+        fail.store(false, Relaxed);
+        up.resolve(&QUERY).await.unwrap();
+        assert_eq!(up.servers[0].fails.load(Relaxed), 0);
+
+        fail.store(true, Relaxed);
+        up.resolve(&QUERY).await.unwrap();
+        assert_eq!(up.servers[0].down_until.load(Relaxed), 0);
+    }
+
+    /// Plain-DNS stand-in: echoes each query back.
+    async fn udp_server() -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn answers_say_whether_they_came_over_doh() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let doh = doh_server(fail.clone()).await;
+        let up = upstream_with_fallback(&[doh], &[udp_server().await]);
+
+        assert!(up.resolve(&QUERY).await.unwrap().encrypted);
+        fail.store(true, Relaxed);
+        let a = up.resolve(&QUERY).await.unwrap();
+        assert_eq!(a.wire, QUERY);
+        assert!(!a.encrypted, "came from the plain-DNS fallback");
+        assert_eq!(&*a.via, FALLBACK_NAME);
+    }
+
+    #[tokio::test]
+    async fn without_fallback_down_servers_are_retried() {
+        let fail = Arc::new(AtomicBool::new(true));
+        let doh = doh_server(fail.clone()).await;
+        let up = upstream(&[doh]);
+        for _ in 0..FAILS_BEFORE_DOWN {
+            assert!(up.resolve(&QUERY).await.is_err());
+        }
+        assert!(up.servers[0].down_until.load(Relaxed) > up.now_ms());
+        fail.store(false, Relaxed);
+        assert!(up.resolve(&QUERY).await.is_ok(), "network back: answered despite the skip window");
+    }
+
+    #[test]
+    fn fallback_uses_resolver_addresses_then_bootstrap() {
+        let mut cfg = UpstreamConfig::default();
+        cfg.resolvers.truncate(1);
+        cfg.resolvers[0].ips = vec!["1.1.1.2".parse().unwrap(), "1.0.0.2".parse().unwrap()];
+        let up = Upstream::new(&cfg).unwrap();
+        let want: Vec<SocketAddr> = ["1.1.1.2:53", "1.0.0.2:53", "9.9.9.9:53", "1.1.1.1:53"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(up.fallback, want);
+        cfg.plain_fallback = false;
+        assert!(Upstream::new(&cfg).unwrap().fallback.is_empty());
+    }
+}

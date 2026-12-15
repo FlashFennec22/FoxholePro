@@ -1,0 +1,31 @@
+[package]
+name = "foxholepro"
+description = "Foxhole Pro DNS ad blocker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "../../build/winres.rs"
+
+[[bin]]
+name = "foxholepro"
+path = "src/main.rs"
+
+[build-dependencies]
+# Embeds the version info, icon and application manifest (Windows targets only).
+embed-resource = "3"
+
+[dependencies]
+foxhole-core.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+windows-sys.workspace = true
+winreg.workspace = true

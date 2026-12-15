@@ -1,0 +1,46 @@
+[package]
+name = "foxholepro-app"
+description = "Foxhole Pro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "../../build/winres.rs"
+
+[[bin]]
+name = "foxholepro-app"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+foxhole-core.workspace = true
+anyhow.workspace = true
+# Local time in the query log.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+egui_extras = "0.37"
+# Checks a blocklist URL before adding it (TLS features come from foxhole-core).
+reqwest = { version = "0.12", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# wgpu renders through Direct3D 12, which falls back to software (WARP) on PCs without a usable
+# GPU driver, so the window opens everywhere. OpenGL isn't guaranteed on Windows.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+rfd = { version = "0.15", default-features = false }
+# Update checker (src/update.rs).
+minisign-verify = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn", "blocking"] }
+sha2 = "0.10"
+# Tray icon; tray-icon 0.19 pairs with tao 0.30.
+tao = "0.30"
+tray-icon = "0.19"
+windows-sys.workspace = true
+winreg.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+# Off Windows the app is for development only: the window, talking to `foxholepro run`.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
