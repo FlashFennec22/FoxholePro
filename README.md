@@ -17,9 +17,9 @@ blocked, from a window instead of a config file:
 
   Foxhole Pro is a bit heavier on system resources than the original, so I've elected to keep the projects separate. If you just want a light set-it-and-forget-it solution, that version will still be supported.
 
-  ## How to install
+## How to install
 
-  Download the latest EXE from the [releases page.](https://github.com/FlashFennec22/FoxholePro/releases)
+Download the latest EXE from the [releases page.](https://github.com/FlashFennec22/FoxholePro/releases)
 
 ## How it works
 
