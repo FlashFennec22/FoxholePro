@@ -135,7 +135,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     if let Some(s) = &app.status {
         app.log.service_started(s.started_at);
     }
-    theme::page_title(ui, "Query log", "Recent DNS lookups from this PC, newest first. Kept in memory only, never saved to disk.");
+    theme::page_title(ui, "Query log", "Recent DNS lookups from this PC, newest first. Kept in RAM, not on disk.");
 
     if !app.log.enabled {
         theme::card(ui, |ui| {
