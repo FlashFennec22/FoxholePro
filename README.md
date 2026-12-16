@@ -15,11 +15,13 @@ blocked, from a window instead of a config file:
 - **Query log**: recent lookups with which rule and list blocked each one, and one-click Allow /
   Block to fix false positives.
 
-  Foxhole Pro is a bit heavier on system resources than the original, so I've elected to keep the projects separate. If you just want a light set-it-and-forget-it solution, that version will still be supported.
+Foxhole Pro is a bit heavier on system resources than the original, so I've elected to keep the projects separate. If you just want a light set-it-and-forget-it solution, that version will still be supported.
 
 ## How to install
 
 Download the latest EXE from the [releases page.](https://github.com/FlashFennec22/FoxholePro/releases)
+
+Alternatively, see build instructions below.
 
 ## How it works
 
@@ -129,7 +131,7 @@ settings, and "Check for updates" in the tray menu checks at once). If it is new
 installed version, the tray offers to open the release page; nothing is downloaded or installed
 automatically.
 
-To publish a release:
+To publish a release if you fork:
 
 1. Bump `version` in the workspace `Cargo.toml` first; the installer reads it from the exe.
 2. Build the exes and the installer.
@@ -137,7 +139,7 @@ To publish a release:
    `FoxholePro-Setup-X.Y.Z.exe` from `installer\Output\`. The release notes are shown in the
    update prompt. Pre-releases and drafts are never offered.
 
-The checker expects releases at `github.com/FlashFennec22/FoxholePro` (`crates/app/src/update.rs`).
+The checker expects releases at `github.com/FlashFennec22/FoxholePro` (`crates/app/src/update.rs`) so adjust accordingly.
 
 ## A note on the query logging function
 
