@@ -89,7 +89,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     theme::section(ui, "About");
     card(ui, |ui| {
         ui.label(RichText::new(format!("Foxhole Pro {}", env!("CARGO_PKG_VERSION"))).strong());
-        ui.label("A system-wide DNS ad blocker. MIT License.");
+        ui.label("A system-wide DNS ad blocker.");
         ui.label("Blocklists are the work of their maintainers: Hagezi, OISD, AdGuard, Steven Black and others.");
     });
 }
