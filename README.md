@@ -4,7 +4,7 @@ A system-wide DNS ad blocker for Windows 11 (and 10, version 2004 or later), and
 [Foxhole](https://github.com/FlashFennec22/Foxhole). Like Foxhole it blocks ads, trackers and
 malware for every app on the PC by answering DNS itself, and sends everything else upstream
 encrypted with DNS-over-HTTPS. Unlike Foxhole, you can choose where those queries go and what gets
-blocked, from a window instead of a config file:
+blocked, from a window instead of a config file:k.
 
 - **Resolvers**: pick from 20 popular DNS-over-HTTPS services (Cloudflare, Quad9, AdGuard DNS,
   DNSBunker, Google, Control D, DNS4EU, OpenDNS, CIRA…), add any DoH URL of your own, or paste a
@@ -134,6 +134,10 @@ To publish a release:
    update prompt. Pre-releases and drafts are never offered.
 
 The checker expects releases at `github.com/FlashFennec22/FoxholePro` (`crates/app/src/update.rs`).
+
+## A note on the query logging function
+
+Foxhole Pro has a query logging function which can be toggled off if the user wishes. The log is only written to RAM and clears at service restart. Max log size can be adjusted in the UI and everything stays on your PC.
 
 ## Thanks
 
