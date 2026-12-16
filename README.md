@@ -1,6 +1,6 @@
 # Foxhole Pro DNS Ad Blocker
 
-A system-wide DNS ad blocker for Windows 11 (and 10, version 2004 or later), and the successor to
+A system-wide DNS ad blocker for Windows 11 (and 10, version 2004 or later), and an expansion upon
 [Foxhole](https://github.com/FlashFennec22/Foxhole). Like Foxhole it blocks ads, trackers and
 malware for every app on the PC by answering DNS itself, and sends everything else upstream
 encrypted with DNS-over-HTTPS. Unlike Foxhole, you can choose where those queries go and what gets
@@ -15,9 +15,13 @@ blocked, from a window instead of a config file:
 - **Query log**: recent lookups with which rule and list blocked each one, and one-click Allow /
   Block to fix false positives.
 
-## How it works
+  Foxhole Pro is a bit heavier on system resources than the original, so I've elected to keep the projects separate. If you just want a light set-it-and-forget-it solution, that version will still be supported.
 
-Two programs, installed to `C:\Program Files\Foxhole Pro`:
+  ## How to install
+
+  Download the latest EXE from the [releases page.](https://github.com/FlashFennec22/FoxholePro/releases)
+
+## How it works
 
 | | runs as | does |
 |---|---|---|
@@ -75,11 +79,11 @@ the DNS level and are skipped.
 
 ### Coming from Foxhole
 
-The installer removes Foxhole first (it can't run alongside: both need port 53) and imports its
+The installer removes Foxhole first and imports its
 settings: allow/block entries become *My rules*; changed blocklists and DoH servers carry over.
 Foxhole's folder `%ProgramData%\Foxhole` is left in place; delete it once you're happy.
 
-## Use
+## In the terminal (Optional)
 
     foxholepro on           turn protection on (also applies hand edits to config.toml)
     foxholepro off          restore your DNS settings; stays off across reboots
@@ -134,6 +138,10 @@ To publish a release:
    update prompt. Pre-releases and drafts are never offered.
 
 The checker expects releases at `github.com/FlashFennec22/FoxholePro` (`crates/app/src/update.rs`).
+
+## A note on the query logging function
+
+Foxhole Pro has a query logging function which can be toggled off if the user wishes. The log is only written to RAM and clears at service restart. Max log size can be adjusted in the UI and everything stays on your PC.
 
 ## Thanks
 
