@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "foxhole-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "foxholepro"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "foxholepro-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
