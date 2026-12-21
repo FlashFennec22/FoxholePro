@@ -42,7 +42,7 @@ impl State {
             let v = match r {
                 Ok(p) => {
                     let addrs: Vec<String> = p.addresses.iter().take(2).map(|a| a.to_string()).collect();
-                    ProbeView::Ok(format!("Answered in {:.0} ms (example.com → {})", p.ms, addrs.join(", ")))
+                    ProbeView::Ok(format!("Answers in {:.0} ms; first answer, with connecting: {:.0} ms (example.com → {})", p.ms, p.first_ms, addrs.join(", ")))
                 }
                 Err(e) => ProbeView::Err(e),
             };
@@ -114,7 +114,8 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                 if let Some(l) = live.filter(|_| r.enabled) {
                     resolver_badge(ui, l.state);
                     if let Some(ms) = l.avg_ms {
-                        ui.label(RichText::new(format!("{ms:.0} ms")).weak());
+                        ui.label(RichText::new(format!("{ms:.0} ms")).weak())
+                            .on_hover_text("Typical response time over the last 10 minutes, not counting time spent connecting");
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
