@@ -6,11 +6,12 @@ use crate::{
     config::{parse_doh_url, Resolver, UpstreamConfig},
     wire,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use hyper_util::client::legacy::connect::HttpInfo;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -30,6 +31,60 @@ const MAX_FALLBACK_SERVERS: usize = 4;
 /// Shown in the query log for answers from the plain-DNS fallback.
 pub const FALLBACK_NAME: &str = "Unencrypted fallback";
 
+/// Response times kept per server; the median of these is shown.
+const MAX_SAMPLES: usize = 15;
+/// Older response times say little about now, so they're dropped rather than shown.
+const SAMPLE_MAX_AGE: Duration = Duration::from_secs(600);
+/// Connections remembered per server. HTTP/2 needs one; HTTP/1.1 servers may get a few.
+const MAX_CONNS: usize = 8;
+/// Queries timed when testing a resolver, after one that opens the connection.
+const PROBE_QUERIES: usize = 5;
+
+/// Recent response times of one server, only counting queries sent on a connection that was
+/// already open: setting one up takes several more round trips and isn't the resolver's speed.
+#[derive(Default)]
+struct Timings {
+    samples: VecDeque<(Instant, f32)>,
+    /// Local address of each connection, and when its first reply arrived.
+    conns: VecDeque<(SocketAddr, Instant)>,
+}
+
+impl Timings {
+    /// Records a reply that arrived at `now` on connection `conn` to a query sent at `sent`.
+    fn record(&mut self, conn: SocketAddr, sent: Instant, now: Instant) {
+        match self.conns.iter().find(|(c, _)| *c == conn) {
+            Some((_, ready)) if *ready <= sent => {
+                if self.samples.len() == MAX_SAMPLES {
+                    self.samples.pop_front();
+                }
+                self.samples.push_back((now, now.duration_since(sent).as_secs_f32() * 1000.0));
+            }
+            // Sent while the connection was still being set up, so it waited for that too.
+            Some(_) => {}
+            None => {
+                if self.conns.len() == MAX_CONNS {
+                    self.conns.pop_front();
+                }
+                self.conns.push_back((conn, now));
+            }
+        }
+    }
+
+    fn typical_ms(&self, now: Instant) -> Option<f32> {
+        median(self.samples.iter().filter(|(t, _)| now.saturating_duration_since(*t) < SAMPLE_MAX_AGE).map(|(_, ms)| *ms).collect())
+    }
+}
+
+fn median(mut v: Vec<f32>) -> Option<f32> {
+    v.sort_by(f32::total_cmp);
+    let mid = v.len() / 2;
+    match v.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(v[mid]),
+        _ => Some((v[mid - 1] + v[mid]) / 2.0),
+    }
+}
+
 struct Server {
     name: Arc<str>,
     url: reqwest::Url,
@@ -40,8 +95,7 @@ struct Server {
     fails: AtomicU32,
     queries: AtomicU64,
     errors: AtomicU64,
-    /// Smoothed response time in microseconds; 0 until the first answer.
-    latency_us: AtomicU64,
+    timings: Mutex<Timings>,
     last_error: Mutex<Option<String>>,
 }
 
@@ -73,6 +127,8 @@ pub struct ResolverStatus {
     pub state: ResolverState,
     pub queries: u64,
     pub errors: u64,
+    /// Typical (median) recent response time, without connection setup. `None` if there is no
+    /// recent measurement. The name predates the median; it is part of the control protocol.
     pub avg_ms: Option<f32>,
     pub last_error: Option<String>,
 }
@@ -112,7 +168,7 @@ impl Upstream {
                 fails: AtomicU32::new(0),
                 queries: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
-                latency_us: AtomicU64::new(0),
+                timings: Mutex::default(),
                 last_error: Mutex::new(None),
             });
         }
@@ -194,10 +250,10 @@ impl Upstream {
         s.queries.fetch_add(1, Relaxed);
         let t0 = Instant::now();
         match self.doh(&s.url, packet).await {
-            Ok(wire) => {
-                let us = t0.elapsed().as_micros() as u64;
-                let old = s.latency_us.load(Relaxed);
-                s.latency_us.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Relaxed);
+            Ok((wire, conn)) => {
+                if let Some(conn) = conn {
+                    s.timings.lock().unwrap().record(conn, t0, Instant::now());
+                }
                 s.fails.store(0, Relaxed);
                 if s.down_until.swap(0, Relaxed) != 0 {
                     info!(server = %s.name, "DoH server recovered");
@@ -224,7 +280,8 @@ impl Upstream {
         }
     }
 
-    async fn doh(&self, url: &reqwest::Url, packet: &[u8]) -> Result<Vec<u8>> {
+    /// The answer, and the local address of the connection it came over.
+    async fn doh(&self, url: &reqwest::Url, packet: &[u8]) -> Result<(Vec<u8>, Option<SocketAddr>)> {
         let resp = self
             .client
             .post(url.clone())
@@ -235,10 +292,11 @@ impl Upstream {
             .send()
             .await?
             .error_for_status()?;
+        let conn = resp.extensions().get::<HttpInfo>().map(HttpInfo::local_addr);
         let bytes = resp.bytes().await?;
         ensure!(bytes.len() >= 12, "short DoH response");
         ensure!(bytes[..2] == packet[..2], "DoH response doesn't match the query");
-        Ok(bytes.to_vec())
+        Ok((bytes.to_vec(), conn))
     }
 
     async fn udp(&self, packet: &[u8]) -> Result<Vec<u8>> {
@@ -266,14 +324,13 @@ impl Upstream {
                 } else {
                     ResolverState::Ok
                 };
-                let lat = s.latency_us.load(Relaxed);
                 ResolverStatus {
                     name: s.name.to_string(),
                     url: s.url.to_string(),
                     state,
                     queries,
                     errors: s.errors.load(Relaxed),
-                    avg_ms: (lat > 0).then(|| lat as f32 / 1000.0),
+                    avg_ms: s.timings.lock().unwrap().typical_ms(Instant::now()),
                     last_error: s.last_error.lock().unwrap().clone(),
                 }
             })
@@ -284,12 +341,16 @@ impl Upstream {
 /// Result of testing one resolver from the app.
 #[derive(Debug, Clone)]
 pub struct Probe {
+    /// Typical (median) response time once connected.
     pub ms: f32,
+    /// How long the first answer took, including connecting (and looking up the server's address).
+    pub first_ms: f32,
     /// What it answered for the test name.
     pub addresses: Vec<IpAddr>,
 }
 
-/// Sends one query to `resolver` alone, the way the service would, and reports how it went.
+/// Queries `resolver` alone, the way the service would, and reports how it went. The first query
+/// opens the connection; the response time is measured on the ones after it.
 pub async fn probe(resolver: &Resolver, bootstrap: &[IpAddr]) -> Result<Probe> {
     let mut r = resolver.clone();
     r.enabled = true;
@@ -298,11 +359,18 @@ pub async fn probe(resolver: &Resolver, bootstrap: &[IpAddr]) -> Result<Probe> {
     let q = wire::build_query("example.com", hickory_proto::rr::RecordType::A)?;
     let t0 = Instant::now();
     let server = &up.servers[0];
-    let wire = up.doh(&server.url, &q).await?;
-    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    let (wire, _) = up.doh(&server.url, &q).await?;
+    let first_ms = t0.elapsed().as_secs_f32() * 1000.0;
     let (addresses, _) = wire::addresses(&wire)?;
     ensure!(!addresses.is_empty(), "the resolver answered, but without any address for example.com");
-    Ok(Probe { ms, addresses })
+    let mut times = Vec::new();
+    for _ in 0..PROBE_QUERIES {
+        let t = Instant::now();
+        up.doh(&server.url, &q).await.context("the resolver answered once, then failed")?;
+        times.push(t.elapsed().as_secs_f32() * 1000.0);
+    }
+    let ms = median(times).unwrap_or(first_ms);
+    Ok(Probe { ms, first_ms, addresses })
 }
 
 #[cfg(test)]
@@ -419,6 +487,85 @@ mod tests {
         fail.store(true, Relaxed);
         up.resolve(&QUERY).await.unwrap();
         assert_eq!(up.servers[0].down_until.load(Relaxed), 0);
+    }
+
+    /// Keep-alive DoH stand-in whose connections are slow to set up: 300 ms before the first
+    /// reply on each, none after. Answers with one A record.
+    async fn slow_connect_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    let mut first = true;
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&req[..i]).to_ascii_lowercase();
+                        let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).unwrap().trim().parse().unwrap();
+                        if req.len() < i + 4 + len {
+                            continue;
+                        }
+                        let mut body = req[i + 4..i + 4 + len].to_vec();
+                        req.clear();
+                        body[2] |= 0x80; // response
+                        body[7] = 1; // one answer
+                        body.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+                        if std::mem::take(&mut first) {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+                        r.extend_from_slice(&body);
+                        let _ = sock.write_all(&r).await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/dns-query")
+    }
+
+    #[tokio::test]
+    async fn response_time_leaves_out_connection_setup() {
+        let up = upstream(&[slow_connect_server().await]);
+        up.resolve(&QUERY).await.unwrap();
+        assert_eq!(up.status()[0].avg_ms, None, "only the connecting query so far");
+        up.resolve(&QUERY).await.unwrap();
+        let ms = up.status()[0].avg_ms.expect("measured on the open connection");
+        assert!(ms < 200.0, "{ms} ms");
+    }
+
+    #[tokio::test]
+    async fn probe_leaves_out_connection_setup() {
+        let r = Resolver { name: "r".into(), url: slow_connect_server().await, ips: vec![], enabled: true };
+        let p = probe(&r, &[]).await.unwrap();
+        assert!(p.first_ms >= 290.0, "{} ms", p.first_ms);
+        assert!(p.ms < 200.0, "{} ms", p.ms);
+        assert_eq!(p.addresses, ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn timings_skip_queries_that_waited_for_a_connection_and_expire() {
+        let (a, b): (SocketAddr, SocketAddr) = ("127.0.0.1:1000".parse().unwrap(), "127.0.0.1:1001".parse().unwrap());
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut t = Timings::default();
+        t.record(a, at(0), at(500));
+        t.record(a, at(100), at(510)); // queued behind the same connection attempt
+        assert_eq!(t.typical_ms(at(510)), None);
+        for (sent, took) in [(1000, 20), (2000, 900), (3000, 30)] {
+            t.record(a, at(sent), at(sent + took));
+        }
+        assert_eq!(t.typical_ms(at(4000)).map(f32::round), Some(30.0), "one outlier doesn't move it");
+        t.record(b, at(5000), at(5800)); // reconnected
+        assert_eq!(t.typical_ms(at(6000)).map(f32::round), Some(30.0));
+        assert_eq!(t.typical_ms(at(4000) + SAMPLE_MAX_AGE), None, "too old to show");
     }
 
     /// Plain-DNS stand-in: echoes each query back.

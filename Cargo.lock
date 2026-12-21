@@ -1566,6 +1566,7 @@ dependencies = [
  "base64 0.22.1",
  "hashbrown 0.15.5",
  "hickory-proto",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde_json",
