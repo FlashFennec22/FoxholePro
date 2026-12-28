@@ -231,12 +231,21 @@ async fn tcp_conn(mut s: TcpStream, state: Arc<Shared>) {
             _ => return,
         }
         let Some(resp) = handle(&buf, &state).await else { return };
-        let mut out = (resp.len() as u16).to_be_bytes().to_vec();
-        out.extend_from_slice(&resp);
+        let Some(out) = frame_tcp(&resp) else { return };
         if s.write_all(&out).await.is_err() {
             return;
         }
     }
+}
+
+/// `resp` with the length prefix DNS uses over TCP. None if it is too long for one: a wrapped
+/// length would make the client misread everything that follows on the connection.
+fn frame_tcp(resp: &[u8]) -> Option<Vec<u8>> {
+    let len = u16::try_from(resp.len()).ok()?;
+    let mut out = Vec::with_capacity(resp.len() + 2);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(resp);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -294,6 +303,14 @@ mod tests {
         assert!(r.truncation);
         assert_eq!(r.id, 0x1234);
         assert!(r.answers.is_empty());
+    }
+
+    #[test]
+    fn tcp_length_prefix_never_wraps() {
+        assert_eq!(frame_tcp(&[7, 8, 9]).unwrap(), [0, 3, 7, 8, 9]);
+        let largest = frame_tcp(&vec![0; 65_535]).unwrap();
+        assert_eq!((&largest[..2], largest.len()), (&[0xff, 0xff][..], 65_537));
+        assert!(frame_tcp(&vec![0; 65_536]).is_none());
     }
 
     /// A plain-DNS server answering every query with a long-lived A record.

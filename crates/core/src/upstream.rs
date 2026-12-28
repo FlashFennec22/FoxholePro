@@ -28,6 +28,9 @@ const DOWN_FOR_MS: u64 = 30_000;
 const FAILS_BEFORE_DOWN: u32 = 3;
 /// Each plain-DNS attempt costs a full timeout when the network is down; don't stack many.
 const MAX_FALLBACK_SERVERS: usize = 4;
+/// The largest a DNS message can be (RFC 1035 gives it a 16-bit length over TCP). A resolver that
+/// sends more is broken or hostile, so the rest isn't read.
+const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 /// Shown in the query log for answers from the plain-DNS fallback.
 pub const FALLBACK_NAME: &str = "Unencrypted fallback";
 
@@ -282,7 +285,7 @@ impl Upstream {
 
     /// The answer, and the local address of the connection it came over.
     async fn doh(&self, url: &reqwest::Url, packet: &[u8]) -> Result<(Vec<u8>, Option<SocketAddr>)> {
-        let resp = self
+        let mut resp = self
             .client
             .post(url.clone())
             .timeout(self.timeout)
@@ -293,10 +296,16 @@ impl Upstream {
             .await?
             .error_for_status()?;
         let conn = resp.extensions().get::<HttpInfo>().map(HttpInfo::local_addr);
-        let bytes = resp.bytes().await?;
+        // Checked before reading and again as data arrives: the declared length may be missing.
+        ensure!(resp.content_length().is_none_or(|n| n <= MAX_DNS_MESSAGE as u64), "the DoH response is too large");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= MAX_DNS_MESSAGE, "the DoH response is too large");
+            bytes.extend_from_slice(&chunk);
+        }
         ensure!(bytes.len() >= 12, "short DoH response");
         ensure!(bytes[..2] == packet[..2], "DoH response doesn't match the query");
-        Ok((bytes.to_vec(), conn))
+        Ok((bytes, conn))
     }
 
     async fn udp(&self, packet: &[u8]) -> Result<Vec<u8>> {
@@ -429,6 +438,59 @@ mod tests {
             }
         });
         format!("http://{addr}/dns-query")
+    }
+
+    /// DoH stand-in answering with the 12-byte query padded with zeros to `size` bytes, or, if
+    /// `size` is None, with zeros until the client hangs up. `declared` sends a Content-Length.
+    async fn sized_server(size: Option<usize>, declared: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|i| req.len() >= i + 4 + QUERY.len()) {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let length = size.filter(|_| declared).map(|n| format!("Content-Length: {n}\r\n")).unwrap_or_default();
+                    let mut out = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n").into_bytes();
+                    let head = out.len();
+                    out.extend_from_slice(&QUERY);
+                    out.resize(head + size.unwrap_or(QUERY.len()), 0);
+                    let mut open = sock.write_all(&out).await.is_ok();
+                    while open && size.is_none() {
+                        open = sock.write_all(&[0; 16 * 1024]).await.is_ok();
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/dns-query")
+    }
+
+    #[tokio::test]
+    async fn the_largest_dns_message_is_accepted() {
+        for declared in [true, false] {
+            let up = upstream(&[sized_server(Some(MAX_DNS_MESSAGE), declared).await]);
+            assert_eq!(up.resolve(&QUERY).await.unwrap().wire.len(), MAX_DNS_MESSAGE, "declared: {declared}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_replies_are_refused_and_the_next_server_is_asked() {
+        for (size, declared) in [(Some(MAX_DNS_MESSAGE + 1), true), (Some(MAX_DNS_MESSAGE + 1), false), (None, false)] {
+            let backup = doh_server(Arc::new(AtomicBool::new(false))).await;
+            let up = upstream(&[sized_server(size, declared).await, backup]);
+            let a = up.resolve(&QUERY).await.unwrap();
+            assert_eq!((&*a.via, a.wire.as_slice()), ("r1", &QUERY[..]), "{size:?}, declared: {declared}");
+            let error = up.status()[0].last_error.clone().unwrap();
+            assert!(error.contains("too large"), "{size:?}, declared: {declared}: {error}");
+        }
     }
 
     fn upstream_with_fallback(urls: &[String], fallback: &[SocketAddr]) -> Upstream {
